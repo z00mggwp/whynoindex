@@ -1,0 +1,18 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    name: Postgres ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['12', '13', '14', '15', '16', '17', '18']
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust -v "$PWD:/w:ro" postgres:${{ matrix.version }}
+          for i in $(seq 60); do docker logs pg 2>&1 | grep -q 'init process complete' && docker exec pg pg_isready -q && break; sleep 1; done
+          docker exec pg psql -U postgres -q -v ON_ERROR_STOP=1 -f /w/whynoindex.sql
+          docker exec pg psql -U postgres -q -f /w/tests/test.sql 2>&1 | tee out.txt
+          grep -q '^DONE' out.txt && ! grep -E '^FAILED|ERROR' out.txt
