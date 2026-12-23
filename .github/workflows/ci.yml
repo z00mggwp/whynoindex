@@ -15,4 +15,15 @@ jobs:
           for i in $(seq 60); do docker logs pg 2>&1 | grep -q 'init process complete' && docker exec pg pg_isready -q && break; sleep 1; done
           docker exec pg psql -U postgres -q -v ON_ERROR_STOP=1 -f /w/whynoindex.sql
           docker exec pg psql -U postgres -q -f /w/tests/test.sql 2>&1 | tee out.txt
-          grep -q '^DONE' out.txt && ! grep -E '^FAILED|ERROR' out.txt
+          grep -q '^DONE' out.txt && ! grep -v 'could not create unique index' out.txt | grep -E '^FAILED|ERROR'
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          grep -q "^-- whynoindex ${GITHUB_REF_NAME#v}:" whynoindex.sql
+          gh release create "$GITHUB_REF_NAME" whynoindex.sql --title "$GITHUB_REF_NAME" --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md)."

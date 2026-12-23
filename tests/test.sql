@@ -23,6 +23,8 @@ CREATE TABLE shop.parts (id int, name text) PARTITION BY RANGE (id);
 CREATE TABLE shop.parts_1 PARTITION OF shop.parts FOR VALUES FROM (0) TO (1000);
 CREATE TABLE shop.parts_2 PARTITION OF shop.parts FOR VALUES FROM (1000) TO (2000);
 CREATE INDEX ON shop.parts (name);
+-- The counters of a session arrive a moment later. ANALYZE must come after that
+SELECT pg_sleep(1.5) \g /dev/null
 ANALYZE shop.orders; ANALYZE shop.small;
 CREATE TABLE shop.old WITH (autovacuum_enabled = off) AS SELECT 1 AS n, repeat('x', 200) AS t FROM generate_series(1, 20000) i;
 CREATE INDEX old_n ON shop.old (n);
@@ -34,8 +36,17 @@ ANALYZE shop.visits;
 -- Before Postgres 15, the counters arrive a moment later
 SELECT pg_sleep(1.5) \g /dev/null
 
+CREATE TABLE shop.twice AS SELECT i % 9000 AS n, repeat('y', 100) AS t FROM generate_series(1, 20000) i;
+\set ON_ERROR_STOP off
+\o /dev/null
+SET client_min_messages = panic;
+CREATE UNIQUE INDEX CONCURRENTLY twice_n ON shop.twice (n);
+SET client_min_messages = warning;
+\o
+\set ON_ERROR_STOP on
 CREATE TEMP TABLE cases (n int GENERATED ALWAYS AS IDENTITY, query text, wants text[]);
 INSERT INTO cases (query, wants) VALUES
+('SELECT * FROM shop.twice WHERE n = 5', '{It is broken,Try: REINDEX INDEX shop.twice_n}'),
 ('SELECT * FROM shop.orders WHERE lower(email) = ''user5@example.com''', '{asks for lower(email)%index has email,An index that fits: CREATE INDEX ON shop.orders (lower(email))}'),
 ('SELECT * FROM shop.orders WHERE id = 5.0', '{The column is integer%as numeric,Try: WHERE id = 5}'),
 ('SELECT * FROM shop.orders WHERE id = 5::numeric;', '{The column is integer%as numeric,Try: WHERE id = ''5''::integer}'),
