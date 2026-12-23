@@ -1,3 +1,5 @@
+> **Note:** This project is no longer actively developed. The code and releases stay available.
+
 # whynoindex
 
 You made an index, and Postgres still reads the whole table. This tells you why, and what to do.
