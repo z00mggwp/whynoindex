@@ -39,7 +39,6 @@ SELECT pg_sleep(1.5) \g /dev/null
 CREATE TABLE shop.twice AS SELECT i % 9000 AS n, repeat('y', 100) AS t FROM generate_series(1, 20000) i;
 \set ON_ERROR_STOP off
 \o /dev/null
-SET client_min_messages = panic;
 CREATE UNIQUE INDEX CONCURRENTLY twice_n ON shop.twice (n);
 SET client_min_messages = warning;
 \o
