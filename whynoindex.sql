@@ -135,6 +135,8 @@ DECLARE
     expression text;
     tail text;
     trigrams text;
+    -- An index belongs on the whole table, not on one partition
+    place regclass := (SELECT CASE WHEN relispartition THEN pg_partition_root(rel) ELSE rel END FROM pg_class WHERE oid = rel);
 BEGIN
     SELECT * INTO s FROM whynoindex.sides(condition, alias);
     IF s.op IN ('<>', '!~~', '!~~*', '!~', '!~*') OR s.lhs IS NULL THEN RETURN NULL; END IF;
@@ -151,12 +153,13 @@ BEGIN
         'USING gist ((' || expression || '))'] LOOP
         IF whynoindex.try(rel, alias, condition, tail) = 'yes' THEN
             -- ((email)) can be written (email)
-            tail := regexp_replace(tail, '\(\(((?:[a-z_][a-z0-9_]*|"[^"]+"))\)', '(\1');
-            RETURN format('CREATE INDEX ON %s %s;', rel, tail);
+            tail := regexp_replace(tail, '\(\(((?:[a-z_][a-z0-9_.]*\([^()]*\)|[a-z_][a-z0-9_]*|"[^"]+"))\)', '(\1');
+            RETURN format('CREATE INDEX ON %s %s;', place, tail);
         END IF;
     END LOOP;
     IF trigrams IS NULL AND s.op IN ('~~', '~~*', '~', '~*') THEN
-        RETURN format('CREATE EXTENSION pg_trgm; CREATE INDEX ON %s USING gin ((%s) gin_trgm_ops);', rel, expression);
+        IF expression !~ '^([a-z_][a-z0-9_]*|"[^"]+")$' THEN expression := '(' || expression || ')'; END IF;
+        RETURN format('CREATE EXTENSION pg_trgm; CREATE INDEX ON %s USING gin (%s gin_trgm_ops);', place, expression);
     END IF;
     RETURN NULL;
 END $f$;
@@ -194,7 +197,12 @@ BEGIN
         END IF;
     ELSIF asked ~ '^\(("[^"]+"|[a-z_][a-z0-9_]*)\)::' AND kind IS NOT NULL THEN
         why := format('The column is %s, but the query compares it as %s', kind, regexp_replace(asked, '^.*?\)::', ''));
-        IF s.rhs ~ '^''[^'']*''::[a-z ]+$' THEN
+        -- Numbers, dates and the like. Texts can be equal as numbers and still be different texts
+        IF kind !~ '^(text|character|"char"|citext)' THEN fix := 'give the value as ' || kind; END IF;
+        IF fix IS NOT NULL AND s.rhs ~ '^''?-?\d+\.0*''?(::numeric|::double precision)?$' THEN
+            other := format('%s %s %s', key, s.op, substring(s.rhs FROM '-?\d+'));
+            IF whynoindex.try(rel, alias, other, tail) = 'yes' THEN fix := 'WHERE ' || other; END IF;
+        ELSIF fix IS NOT NULL AND s.rhs ~ '^''[^'']*''::[a-z ]+$' THEN
             other := format('%s %s %s::%s', key, s.op, regexp_replace(s.rhs, '::[a-z ]+$', ''), kind);
             IF whynoindex.try(rel, alias, other, tail) = 'yes' THEN fix := 'WHERE ' || other; END IF;
         END IF;
@@ -236,6 +244,7 @@ DECLARE
     found_one boolean := false;
     seen text[] := '{}';
     mark text;
+    leads boolean;
 BEGIN
     query := regexp_replace(query, '[;\s]+$', '');
     now_plan := whynoindex.plan(query);
@@ -265,6 +274,20 @@ BEGIN
         RETURN NEXT format('%s: reads the whole table%s to find about %s', rel,
             CASE WHEN info.reltuples > 0 THEN format(' (%s rows)', round(info.reltuples::numeric)) ELSE '' END, node ->> 'Plan Rows');
         parts := whynoindex.split(filter, 'AND');
+        -- The result of a subquery is only a name in the plan. Any other value of its type will do
+        FOR i IN 1 .. array_length(parts, 1) LOOP
+            IF parts[i] ~ '\$0|\((Init|Sub)Plan \d+\)' AND array_length(whynoindex.columns(rel, alias, parts[i]), 1) = 1 THEN
+                parts[i] := regexp_replace(parts[i], '\(InitPlan \d+\)\.col\d+|\((Init|Sub)Plan \d+\)|\$\d+',
+                    (SELECT format('(SELECT NULL::%s)', format_type(atttypid, atttypmod)) FROM pg_attribute
+                     WHERE attrelid = rel AND attnum = (whynoindex.columns(rel, alias, parts[i]))[1]), 'g');
+            END IF;
+        END LOOP;
+        filter := '(' || array_to_string(parts, ') AND (') || ')';
+        verdict := whynoindex.try(rel, alias, filter);
+        IF verdict NOT IN ('yes', 'no') THEN
+            RETURN NEXT format('  Can not tell, this condition does not stand alone: %s', verdict);
+            CONTINUE;
+        END IF;
         asked := whynoindex.columns(rel, alias, filter);
         usable := false;
         fixed := false;
@@ -281,6 +304,20 @@ BEGIN
             CONTINUE WHEN NOT (coalesce(idx.used, '{}') || idx.keys) && asked;
             RETURN NEXT format('  %s', idx.name);
             verdict := whynoindex.try(rel, alias, filter, idx.tail);
+            -- The columns in the first part of the index
+            IF idx.keys[0] > 0 THEN first := ARRAY[idx.keys[0]];
+            ELSE SELECT coalesce(array_agg(attnum), '{}') INTO first FROM pg_attribute
+                 WHERE attrelid = rel AND attnum > 0 AND NOT attisdropped AND idx.key ~ ('\m' || attname || '\M');
+            END IF;
+            -- Postgres can also use the second column alone, but then it reads the whole index
+            IF verdict = 'yes' AND idx.method = 'btree' THEN
+                leads := false;
+                FOREACH part IN ARRAY parts LOOP
+                    leads := leads OR whynoindex.columns(rel, alias, part) && first
+                        AND whynoindex.try(rel, alias, '(' || part || ')' || coalesce(' AND ' || idx.pred, ''), idx.tail) = 'yes';
+                END LOOP;
+                IF NOT leads THEN verdict := 'no'; END IF;
+            END IF;
 
             IF verdict = 'yes' AND NOT idx.valid THEN
                 RETURN NEXT '    It is broken. CREATE INDEX CONCURRENTLY did not finish';
@@ -298,7 +335,7 @@ BEGIN
                         ELSE format('    It counts with old numbers: %s rows changed since the last ANALYZE', info.n_mod_since_analyze) END;
                     RETURN NEXT format('    Try: ANALYZE %s;', rel);
                 ELSIF info.relpages <= 20 THEN
-                    RETURN NEXT format('    That is right. The table has only %s pages', info.relpages);
+                    RETURN NEXT format('    That is right. The table is small, only %s kB', info.relpages * current_setting('block_size')::int / 1024);
                 ELSIF current_setting('random_page_cost')::float > 1.1 AND EXISTS (
                     SELECT FROM jsonb_path_query(whynoindex.plan(query, ARRAY['random_page_cost=1.1']), '$.**."Index Name"') n
                     JOIN pg_class c ON c.relname = n #>> '{}' WHERE c.oid = idx.name) THEN
@@ -320,11 +357,6 @@ BEGIN
                         RETURN NEXT '    if that is what you mean';
                     END IF;
                     CONTINUE;
-                END IF;
-                -- The columns in the first part of the index
-                IF idx.keys[0] > 0 THEN first := ARRAY[idx.keys[0]];
-                ELSE SELECT coalesce(array_agg(attnum), '{}') INTO first FROM pg_attribute
-                     WHERE attrelid = rel AND attnum > 0 AND NOT attisdropped AND idx.key ~ ('\m' || attname || '\M');
                 END IF;
                 IF NOT first && asked THEN
                     RETURN NEXT format('    It is sorted by %s first, and the query does not ask for that', idx.key);

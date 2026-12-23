@@ -24,11 +24,20 @@ CREATE TABLE shop.parts_1 PARTITION OF shop.parts FOR VALUES FROM (0) TO (1000);
 CREATE TABLE shop.parts_2 PARTITION OF shop.parts FOR VALUES FROM (1000) TO (2000);
 CREATE INDEX ON shop.parts (name);
 ANALYZE shop.orders; ANALYZE shop.small;
+CREATE TABLE shop.old WITH (autovacuum_enabled = off) AS SELECT 1 AS n, repeat('x', 200) AS t FROM generate_series(1, 20000) i;
+CREATE INDEX old_n ON shop.old (n);
+ANALYZE shop.old;
+UPDATE shop.old SET n = 2 WHERE ctid NOT IN (SELECT ctid FROM shop.old LIMIT 5);
+CREATE TABLE shop.visits AS SELECT i AS a, repeat(md5(i::text), 4) AS b, i % 300 AS c FROM generate_series(1, 20000) i;
+CREATE INDEX visits_b_c ON shop.visits (b, c);
+ANALYZE shop.visits;
+-- Before Postgres 15, the counters arrive a moment later
+SELECT pg_sleep(1.5) \g /dev/null
 
 CREATE TEMP TABLE cases (n int GENERATED ALWAYS AS IDENTITY, query text, wants text[]);
 INSERT INTO cases (query, wants) VALUES
 ('SELECT * FROM shop.orders WHERE lower(email) = ''user5@example.com''', '{asks for lower(email)%index has email,An index that fits: CREATE INDEX ON shop.orders (lower(email))}'),
-('SELECT * FROM shop.orders WHERE id = 5.0', '{The column is integer%as numeric}'),
+('SELECT * FROM shop.orders WHERE id = 5.0', '{The column is integer%as numeric,Try: WHERE id = 5}'),
 ('SELECT * FROM shop.orders WHERE id = 5::numeric;', '{The column is integer%as numeric,Try: WHERE id = ''5''::integer}'),
 ('SELECT * FROM shop.orders WHERE date(created_at) = ''2026-02-01''', '{asks for date(created_at),Try: WHERE created_at >= ''2026-02-01''::date AND created_at <}'),
 ('SELECT * FROM shop.orders WHERE day::date = ''2026-02-01''', '{Try: WHERE day >= ''2026-02-01''::date AND day <}'),
@@ -41,16 +50,14 @@ INSERT INTO cases (query, wants) VALUES
 ('SELECT * FROM shop.orders WHERE id = 5 OR note = ''note 7''', '{every side needs an index%note = ''note 7'',CREATE INDEX ON shop.orders (note)}'),
 ('SELECT * FROM shop.orders WHERE note = ''it''''s (a AND b'' AND lower(country) = ''c5''', '{CREATE INDEX ON shop.orders (note)}'),
 ('SELECT * FROM shop.orders WHERE tags @> ARRAY[''t5'']', '{CREATE INDEX ON shop.orders USING gin (tags)}'),
-('SELECT * FROM shop.small WHERE n = 5', '{That is right. The table has only 1 pages}'),
-('SELECT * FROM shop.fresh WHERE n < 19000', '{never analyzed,Try: ANALYZE shop.fresh}'),
+('SELECT * FROM shop.small WHERE n = 5', '{That is right. The table is small, only 8 kB}'),
+('SELECT * FROM shop.old WHERE n = 1', '{counts with old numbers,Try: ANALYZE shop.old}'),
+('SELECT * FROM shop.visits WHERE c = 5', '{sorted by b first,CREATE INDEX ON shop.visits (c)}'),
 ('SELECT * FROM shop.orders WHERE id = 5', '{No table is read from start to end}'),
 ('SELECT * FROM shop.orders o JOIN shop.small s ON s.id = o.id + 1', '{no condition in WHERE}'),
-('SELECT * FROM shop.parts WHERE lower(name) = ''x''', '{asks for lower(name)}'),
+('SELECT * FROM shop.parts WHERE lower(name) = ''x''', '{asks for lower(name),CREATE INDEX ON shop.parts (lower(name))}'),
 ('UPDATE shop.orders SET note = ''changed'' WHERE lower(email) = ''user5@example.com''', '{lower(email)}'),
-('SELECT * FROM shop.orders WHERE note = (SELECT max(t) FROM shop.fresh)', '{shop.orders}');
--- Since Postgres 18, an index can be used without its first column
-INSERT INTO cases (query, wants) SELECT 'SELECT * FROM shop.orders WHERE country = ''c77''', '{sorted by status first,CREATE INDEX ON shop.orders (country)}'
-WHERE current_setting('server_version_num')::int < 180000;
+('SELECT * FROM shop.orders WHERE note = (SELECT max(t) FROM shop.fresh)', '{CREATE INDEX ON shop.orders (note)}');
 INSERT INTO cases (query, wants) SELECT 'SELECT * FROM shop.orders WHERE lower(email) = $1', '{asks for lower(email),CREATE INDEX ON shop.orders (lower(email))}'
 WHERE current_setting('server_version_num')::int >= 160000;
 
@@ -75,6 +82,9 @@ SELECT 'PROOF ' || works || ' ' || advice FROM proof;
 SELECT 'FAILED ' || n || ' ' || query || ' wants ' || w || E'\n' || answer FROM answers, unnest(wants) w WHERE position('%' IN w) = 0 AND position(w IN answer) = 0
    OR position('%' IN w) > 0 AND answer NOT LIKE '%' || replace(w, '_', '\_') || '%';
 SELECT 'FAILED proof ' || query || ' ' || advice FROM proof WHERE NOT works;
+SET random_page_cost = 60;
+SELECT 'FAILED never analyzed ' || a FROM (SELECT string_agg(l, E'\n') AS a FROM whynoindex.why('SELECT * FROM shop.fresh WHERE n > 19990') l) x WHERE a NOT LIKE '%never analyzed%ANALYZE shop.fresh%';
+RESET random_page_cost;
 SELECT 'FAILED something is left behind' WHERE EXISTS (SELECT FROM pg_class WHERE relname LIKE 'whynoindex_copy%');
 SELECT 'FAILED the update ran' WHERE EXISTS (SELECT FROM shop.orders WHERE note = 'changed');
 -- A second statement must not change anything
