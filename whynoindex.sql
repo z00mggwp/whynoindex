@@ -283,7 +283,7 @@ BEGIN
             END IF;
         END LOOP;
         filter := '(' || array_to_string(parts, ') AND (') || ')';
-        verdict := whynoindex.try(rel, alias, filter);
+        verdict := whynoindex.try(rel, alias, filter, VARIADIC '{}'::text[]);
         IF verdict NOT IN ('yes', 'no') THEN
             RETURN NEXT format('  Can not tell, this condition does not stand alone: %s', verdict);
             CONTINUE;
